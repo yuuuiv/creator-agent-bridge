@@ -1,0 +1,49 @@
+{
+  "creators": [
+    {"creatorId":"c01","name":"Mia Studio","platform":"TikTok","region":"US","language":"en","followers":48000,"avgViews":9000,"gender":"female","skinTone":"medium","hasContact":true},
+    {"creatorId":"c02","name":"Olive","platform":"TikTok","region":"US","language":"en","followers":48000,"avgViews":12000,"hasContact":true},
+    {"creatorId":"c03","name":"Sol","platform":"TikTok","region":"US","language":"en","followers":87000,"avgViews":26000,"hasContact":false},
+    {"creatorId":"c04","name":"Mia Daily","platform":"TikTok","region":"GB","language":"en","followers":23000,"avgViews":6500,"hasContact":true},
+    {"creatorId":"c05","name":"Leo","platform":"TikTok","region":"US","language":"en","followers":32000,"avgViews":8100,"hasContact":true},
+    {"creatorId":"c06","name":"Nova","platform":"TikTok","region":"US","language":"en","followers":56000,"avgViews":16000,"hasContact":true},
+    {"creatorId":"c07","name":"Jun","platform":"Instagram","region":"US","language":"en","followers":120000,"avgViews":38000,"hasContact":true}
+  ],
+  "projects": {
+    "p1": {
+      "expired":false,
+      "contacts":{"c01":"studio@example.test","c02":" STUDIO@example.test ","c03":null,"c04":"daily@example.test","c05":null,"c06":"nova@example.test"},
+      "existing":{"c06":"queued"}
+    },
+    "p0":{"expired":true,"contacts":{"c04":"daily@example.test"},"existing":{}}
+  },
+  "threads": {
+    "t1":{"currency":"CNY","deliverables":["视频","图文"]},
+    "t2":{"currency":"CNY","deliverables":["视频","直播"]}
+  },
+  "requests": [
+    {"id":"s1","tool":"screen_creators","params":{"region":"US","language":"en","followerMin":30000}},
+    {"id":"s2","tool":"screen_creators","params":{"mode":"keyword","aiQuery":"mia"}},
+    {"id":"b1","tool":"plan_invite_batch","params":{"projectId":"p1","creatorIds":["c06","c01","c02","c01","c05","c04"]}},
+    {"id":"b2","tool":"plan_invite_batch","params":{"projectId":"p0","creatorIds":["c04"]}},
+    {"id":"d1","tool":"draft_negotiation","params":{"threadId":"t1","negotiationItems":[{"amountMinor":60000},{"amountMinor":20000}]}},
+    {"id":"d2","tool":"draft_negotiation","params":{"threadId":"t2","negotiationItems":[{"amountMinor":40000}]}},
+    {"id":"err-limit","tool":"screen_creators","params":{"region":"FR"}},
+    {"id":"err-login","tool":"screen_creators","params":{"region":"CA"}},
+    {"id":"err-owner","tool":"draft_negotiation","params":{"threadId":"t3","negotiationItems":[{"amountMinor":24000}]}},
+    {"id":"err-json","tool":"screen_creators","params":{"region":"ES"}},
+    {"id":"err-field","tool":"plan_invite_batch","params":{"creatorIds":["c01"]}}
+  ],
+  "mockResponses": {
+    "err-limit":{"status":429,"retryAfter":18},
+    "err-login":{"status":401},
+    "err-owner":{"status":403},
+    "err-json":{"status":200,"body":"{\"creators\":["}
+  },
+  "inviteResults": [
+    {"rowId":"r01","projectId":"p1","creatorId":"c06","status":"queued"},
+    {"rowId":"r02","projectId":"p1","creatorId":"c05","status":"skipped","reason":"no_email"},
+    {"rowId":"r03","projectId":"p1","creatorId":"c02","status":"duplicate","reason":"duplicate_email"},
+    {"rowId":"r04","projectId":"p1","creatorId":"c01","status":"failed","reason":"drain_budget_exceeded"},
+    {"rowId":"r05","projectId":"p0","creatorId":"c04","status":"skipped","reason":"project_expired"}
+  ]
+}

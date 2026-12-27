@@ -1,0 +1,5 @@
+{"object_id": "err-limit", "status": 429, "retry_after_s": 18, "error": "rate_limited"}
+{"object_id": "err-login", "status": 401, "error": "auth"}
+{"object_id": "err-owner", "status": 403, "error": "auth"}
+{"object_id": "err-json", "error": "invalid_json"}
+{"object_id": "err-field", "error": "missing_field"}
