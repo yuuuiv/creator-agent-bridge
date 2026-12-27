@@ -57,7 +57,7 @@ python -B agent_bridge/agent_bridge.py --fixtures agent_bridge/fixtures/fixtures
 python -B -m unittest discover -s agent_bridge -v
 ```
 
-在 Python 3.10、3.11 和 3.12 下分别运行了 [test_agent_bridge.py](test_agent_bridge.py)，每次均有 22 项测试通过。测试在两个临时目录各跑一次 CLI，逐字节比较两份报告与两份日志，再与仓库样例核对。另用样本查了三处结果。
+在 Python 3.10、3.11 和 3.12 下分别运行了 [test_agent_bridge.py](test_agent_bridge.py)，每次均有 30 项测试通过。测试在两个临时目录各跑一次 CLI，逐字节比较两份报告与两份日志，再与仓库样例核对。以下三项用仓库样本逐条核对。
 
 | 输入 | 实跑结果 |
 | --- | --- |
@@ -65,11 +65,15 @@ python -B -m unittest discover -s agent_bridge -v
 | `d1` 和 `d2` | 2 对 2 生成待核草稿，1 对 2 要求补齐。均未产生订单。 |
 | `err-limit` 至 `err-field` | 日志依次记录 429（18 秒）、401、403、响应 JSON 损坏、缺项目字段。后续 `r01` 至 `r05` 仍出现在报告中。 |
 
+另外用临时样本核对了三种情况。去掉待重试达人 `c01` 的播放量后，系统记录字段缺失，仍将共用邮箱的 `c02` 标为重复。关键词筛选缺少 `aiQuery` 时记录 `missing_field`，只有空白时记录 `invalid_data`。粉丝量阈值 `30000.0` 和 `30000` 返回同一名单。
+
 ### 接入范围
 
-在 [agent_bridge.py](agent_bridge.py) 中，`process(data, call_tool=...)` 接受签名为 `call_tool(tool_name, params)` 的函数。默认使用 `FixtureTools.call_tool`。真实接入时，用固定 HTTPS 网关的适配器替换它，先校验请求，再返回筛选 ID 列表、逐行预览或对齐结果。非成功响应只转换为 `GatewayError(status, retry_after)`，不向模型传错误正文。
+在 [agent_bridge.py](agent_bridge.py) 中，`process(data, call_tool=...)` 默认使用 `FixtureTools.call_tool`。接入 HTTPS 时，宿主调用 `make_https_call_tool(base_url=..., post_json=..., timeout_ms=10000)`，把返回的 `call_tool(tool_name, params)` 注入 `process`。网关地址由宿主固定，认证交给网关，工具参数不携带凭据。
 
-这里只运行了离线实现。付费配额、身份验证、投递服务重试、生产写入和客户端联调属于[接入设计](../answer.md)，未调用真实平台。
+宿主提供的 `post_json` 接收 URL、请求体和毫秒超时，返回状态码、已换算成秒的等待时间（可为空）和响应正文。适配器先校验请求，再调用 `/tools`。非 2xx 响应只向上抛出 `GatewayError(status, retry_after)`。
+
+本地用模拟传输核对了成功响应、429 和 403，确认禁用参数不会触发请求，错误正文不会写入报告或日志。未连接真实平台。付费配额、身份验证、投递重试和客户端联调的边界见[交付说明](../answer.md)。
 
 ## 维护
 

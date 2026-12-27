@@ -5,6 +5,7 @@ import argparse
 import json
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HOME = Path(__file__).resolve().parent
 FIXTURES = HOME / "fixtures"
@@ -18,6 +19,10 @@ NUM_FILTERS = {name + bound for name in RANGES for bound in ("Min", "Max")}
 
 class Forbidden(ValueError):
     """Unsupported tool or parameter. Do not forward the original content."""
+
+
+class MissingField(ValueError):
+    """A required tool parameter was not supplied."""
 
 
 class GatewayError(Exception):
@@ -41,12 +46,17 @@ def natural(value):
     return type(value) is int and value >= 0
 
 
+def nonnegative_json_integer(value):
+    # JSON Schema treats 1 and 1.0 alike. Keep booleans and fractions out.
+    return natural(value) or (type(value) is float and value.is_integer() and value >= 0)
+
+
 def fields(obj, required, optional=()):
     require(isinstance(obj, dict))
     if obj.keys() - set(required) - set(optional):
         raise Forbidden()
     if not obj.keys() >= set(required):
-        raise KeyError("missing field")
+        raise MissingField()
 
 
 def validate(tool, params):
@@ -54,14 +64,18 @@ def validate(tool, params):
     if tool == SCREEN:
         fields(params, (), TEXT_FILTERS | NUM_FILTERS | {"mode", "aiQuery"})
         require(params.get("mode", "pro") in ("pro", "keyword"))
-        require(("aiQuery" in params) == (params.get("mode") == "keyword"))
+        if params.get("mode") == "keyword":
+            if "aiQuery" not in params:
+                raise MissingField()
+        else:
+            require("aiQuery" not in params)
         for key in params.keys() & (TEXT_FILTERS | {"aiQuery"}):
             value = params[key]
             require(
                 isinstance(value, str) and value.strip() and len(value) <= (100 if key == "aiQuery" else 64)
             )
         for key in params.keys() & NUM_FILTERS:
-            require(natural(params[key]))
+            require(nonnegative_json_integer(params[key]))
         for key in RANGES:
             require(params.get(key + "Min", 0) <= params.get(key + "Max", float("inf")))
     elif tool == PLAN:
@@ -75,7 +89,7 @@ def validate(tool, params):
         require(isinstance(items, list) and 1 <= len(items) <= 100)
         for item in items:
             fields(item, {"amountMinor"})
-            require(natural(item["amountMinor"]) and item["amountMinor"] <= 10**9)
+            require(nonnegative_json_integer(item["amountMinor"]) and item["amountMinor"] <= 10**9)
     else:
         raise Forbidden()
 
@@ -84,6 +98,29 @@ def validate_ids(creators):
     require(isinstance(creators, list) and 1 <= len(creators) <= 1000)
     for cid in creators:
         identifier(cid)
+
+
+def make_https_call_tool(*, base_url, post_json, timeout_ms=10_000):
+    """Bind the trusted gateway transport outside the agent. The CLI stays offline.
+
+    post_json(url, payload, timeout_ms=...) returns (status, retry_after_s, body).
+    The host controls the endpoint and authentication. No credentials go in params.
+    """
+    endpoint = urlsplit(base_url)
+    require(endpoint.scheme == "https" and endpoint.hostname and endpoint.username is None)
+    require(not endpoint.query and not endpoint.fragment)
+    require(natural(timeout_ms) and timeout_ms > 0 and callable(post_json))
+    url = base_url.rstrip("/") + "/tools"
+
+    def call_tool(tool_name, params):
+        validate(tool_name, params)
+        payload = {"tool_name": tool_name, "params": params}
+        status, retry_after_s, body = post_json(url, payload, timeout_ms=timeout_ms)
+        if not natural(status) or not 200 <= status < 300:
+            raise GatewayError(status, retry_after_s)
+        return json.loads(body)
+
+    return call_tool
 
 
 def filter_creators(creators, criteria):
@@ -97,10 +134,12 @@ def filter_creators(creators, criteria):
         del exact["language"]
 
     def matches(c):
-        if c.get("hasContact") is not True or not natural(c.get("followers")):
+        if not isinstance(c, dict) or c.get("hasContact") is not True or not natural(c.get("followers")):
             return False
-        if any(str(c.get(k, "")).strip().casefold() != v for k, v in exact.items()):
-            return False
+        for key, expected in exact.items():
+            actual = c.get(key)
+            if not isinstance(actual, str) or actual.strip().casefold() != expected:
+                return False
         for prefix, field in RANGES.items():
             low, high = query.get(prefix + "Min"), query.get(prefix + "Max")
             value = c.get(field)
@@ -108,7 +147,10 @@ def filter_creators(creators, criteria):
                 return False
             if high is not None and (not natural(value) or value > high):
                 return False
-        return "aiQuery" not in query or query["aiQuery"].strip().casefold() in c.get("name", "").casefold()
+        if "aiQuery" not in query:
+            return True
+        name = c.get("name")
+        return isinstance(name, str) and query["aiQuery"].strip().casefold() in name.casefold()
 
     return sorted(filter(matches, creators), key=lambda c: c["followers"], reverse=True)
 
@@ -132,7 +174,7 @@ def plan_invite_batch(creators, project):
     contacts, existing = project["contacts"], project.get("existing", {})
     require(isinstance(contacts, dict) and isinstance(existing, dict))
     # Reserve active addresses before walking the batch, even for a different ID.
-    reserved = {mailbox(contacts.get(cid)) for cid in existing}
+    reserved = {address for cid in existing if (address := mailbox(contacts.get(cid)))}
     ids, emails = set(), set()
 
     def classify(cid):
@@ -179,7 +221,6 @@ class FixtureTools:
     def project_snapshot(self, project_id):
         project = self.data["projects"][project_id]
         allowed = {c["creatorId"] for c in self.data["creators"] if c["hasContact"] is True}
-        contacts = {cid: v for cid, v in project["contacts"].items() if cid in allowed}
         existing = dict(project.get("existing", {}))
         # Receipts are the current states here, not an unordered stream of past events.
         for row in self.data.get("inviteResults", []):
@@ -192,6 +233,12 @@ class FixtureTools:
                 existing.setdefault(cid, "queued")
             elif row.get("status") == "failed" and row.get("reason") == "drain_budget_exceeded":
                 existing.setdefault(cid, "retry_pending")
+        # A missing profile metric cannot release an address reserved by an existing task.
+        contacts = {
+            cid: address
+            for cid, address in project["contacts"].items()
+            if cid in allowed or cid in existing
+        }
         return {**project, "contacts": contacts, "existing": existing}
 
     def call_tool(self, tool_name, params):
@@ -293,7 +340,7 @@ def run_request(request, ref, call_tool, errors):
         ]
     currency = value["currency"]
     require(re.fullmatch("[A-Z]{3}", currency))
-    amounts = "、".join(str(i["amountMinor"]) for i in params["negotiationItems"])
+    amounts = "、".join(str(int(i["amountMinor"])) for i in params["negotiationItems"])
     return [
         decision(
             ref,
@@ -336,7 +383,7 @@ def failure(ref, exc):
         action = "拒绝未授权的工具或参数，仅可使用白名单字段。"
     elif isinstance(exc, (json.JSONDecodeError, UnicodeError)):
         code, action = "invalid_json", "检查 JSON 编码与完整性后单独重跑。"
-    elif isinstance(exc, KeyError):
+    elif isinstance(exc, (KeyError, MissingField)):
         code, action = "missing_field", "核对必填字段及引用的对象，补齐后单独重跑。"
     elif isinstance(exc, OSError):
         code, category, action = "io_error", HUMAN, "检查文件访问权限或服务连接。"

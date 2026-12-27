@@ -26,6 +26,19 @@ def facts(decisions):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_missing_stats_do_not_free_a_reserved_mailbox(self):
+        data = fixtures()
+        data["requests"] = [r for r in data["requests"] if r["id"] == "b1"]
+        creator = next(c for c in data["creators"] if c["creatorId"] == "c01")
+        del creator["avgViews"]
+        rows, errors = bridge.process(data)
+        self.assertEqual(errors, [{"object_id": "c01", "error": "missing_field"}])
+        observed = facts(rows)
+        self.assertEqual(observed["b1/p1/2/c01"], "duplicate/retry_pending")
+        self.assertEqual(observed["b1/p1/3/c02"], "duplicate/duplicate_email")
+        self.assertEqual(observed["b1/p1/6/c04"], "planned/awaiting_confirmation")
+        self.assertNotIn("@", str((rows, errors)))
+
     def test_pending_retry_blocks_new_preview_and_shared_mailbox(self):
         data = fixtures()
         snapshot = deepcopy(data)
@@ -81,6 +94,18 @@ class PreviewTests(unittest.TestCase):
         rows = bridge.plan_invite_batch(list(contacts), {"expired": False, "contacts": contacts})
         self.assertEqual([r["reason"] for r in rows], ["no_email"] * 6 + ["awaiting_confirmation"])
 
+    def test_existing_task_without_email_does_not_reserve_a_new_slot(self):
+        project = {
+            "expired": False,
+            "existing": {"a": "queued", "b": "sent"},
+            "contacts": {"a": None, "b": "bad", "d": "d@example.test"},
+        }
+        rows = bridge.plan_invite_batch(["a", "b", "c", "d"], project)
+        self.assertEqual(
+            [r["reason"] for r in rows],
+            ["already_queued", "already_sent", "no_email", "awaiting_confirmation"],
+        )
+
     def test_pending_holds_only_its_own_project_and_does_not_use_capacity(self):
         data = fixtures()
         data["projects"]["other"] = deepcopy(data["projects"]["p1"])
@@ -106,6 +131,16 @@ class ScreeningTests(unittest.TestCase):
         for flag in [False, 1, "true", None]:
             candidate = dict(fixtures()["creators"][0], hasContact=flag)
             self.assertEqual(bridge.filter_creators([candidate], {}), [])
+
+    def test_direct_keyword_filter_skips_invalid_names(self):
+        original = fixtures()["creators"][0]
+        rows = [dict(original, name=name) for name in (None, 1, ["Mia"])] + [original]
+        result = bridge.filter_creators(rows, {"mode": "keyword", "aiQuery": "mia"})
+        self.assertEqual(result, [original])
+
+    def test_missing_category_is_not_the_string_none(self):
+        candidate = dict(fixtures()["creators"][0], skinTone=None)
+        self.assertEqual(bridge.filter_creators([candidate], {"skinTone": "none"}), [])
 
     def test_closed_ranges_and_categories(self):
         self.assertEqual(
@@ -143,11 +178,70 @@ class ScreeningTests(unittest.TestCase):
 
 
 class ContractTests(unittest.TestCase):
+    def test_https_adapter_uses_fixed_url_timeout_and_validated_params(self):
+        post = Mock(return_value=(200, None, '["c01"]'))
+        call = bridge.make_https_call_tool(base_url="https://gateway.test/v1/", post_json=post)
+        rows, logs = bridge.process({"requests": fixtures()["requests"][:1]}, call)
+        self.assertEqual(logs, [])
+        self.assertIn("c01", facts(rows)["s1"])
+        post.assert_called_once_with(
+            "https://gateway.test/v1/tools",
+            {"tool_name": bridge.SCREEN, "params": fixtures()["requests"][0]["params"]},
+            timeout_ms=10000,
+        )
+        post.reset_mock()
+        with self.assertRaises(bridge.Forbidden):
+            call(bridge.PLAN, {"projectId": "p1", "creatorIds": ["c01"], "body": "send"})
+        with self.assertRaises(ValueError):
+            bridge.make_https_call_tool(base_url="http://gateway.test", post_json=post)
+        post.assert_not_called()
+
+    def test_https_adapter_does_not_echo_upstream_errors(self):
+        post = Mock(side_effect=[(429, 18, "private_text"), (403, None, "private_text")])
+        call = bridge.make_https_call_tool(base_url="https://gateway.test", post_json=post)
+        rows, logs = bridge.process({"requests": fixtures()["requests"][:2]}, call)
+        self.assertEqual([r["category"] for r in rows], [bridge.LIMIT, bridge.DENY])
+        self.assertEqual(logs[0]["retry_after_s"], 18)
+        self.assertEqual(logs[1]["status"], 403)
+        self.assertNotIn("private_text", str((rows, logs)))
+
+    def test_keyword_missing_query_and_blank_are_distinct(self):
+        stub = Mock(return_value=["c01"])
+        requests = [
+            {"id": "absent", "tool": bridge.SCREEN, "params": {"mode": "keyword"}},
+            {"id": "blank", "tool": bridge.SCREEN, "params": {"mode": "keyword", "aiQuery": " "}},
+            {"id": "ok", "tool": bridge.SCREEN, "params": {}},
+        ]
+        rows, errors = bridge.process({"requests": requests}, stub)
+        self.assertEqual([e["error"] for e in errors], ["missing_field", "invalid_data"])
+        self.assertIn("c01", facts(rows)["ok"])
+        stub.assert_called_once_with(bridge.SCREEN, {})
+
+    def test_integer_valued_json_numbers_match_the_contract(self):
+        data = fixtures()
+        data["requests"] = [r for r in data["requests"] if r["id"] in ("s1", "d1")]
+        data["inviteResults"] = []
+        expected, _ = bridge.process(data)
+        for request in data["requests"]:
+            p = request["params"]
+            if request["tool"] == bridge.SCREEN:
+                p["followerMin"] = float(p["followerMin"])
+            else:
+                for item in p["negotiationItems"]:
+                    item["amountMinor"] = float(item["amountMinor"])
+        self.assertEqual(bridge.process(data), (expected, []))
+        for bad in (True, -1.0, 1.5):
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                bridge.validate(bridge.SCREEN, {"followerMin": bad})
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                bridge.validate(bridge.DRAFT, {"threadId": "t", "negotiationItems": [{"amountMinor": bad}]})
+
     def test_forbidden_fields_never_reach_transport(self):
         send = Mock()
         for tool, params in [
             (bridge.PLAN, {"creatorIds": ["c01"], "projectId": "p1", "email": "override@example.test"}),
             (bridge.PLAN, {"creatorIds": ["c01"], "projectId": "p1", "send": True}),
+            (bridge.PLAN, {"creatorIds": ["c01"], "projectId": "p1", "body": "send"}),
             (bridge.SCREEN, {"balance": 999}),
             (bridge.SCREEN, {"hasContact": False}),
             (

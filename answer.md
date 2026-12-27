@@ -90,7 +90,7 @@
 
 ### 2. plan_invite_batch
 
-项目 ID 来自用户所选项目，达人 ID 来自获授权的名单。只传标识，服务端解析邮箱、查已有任务和有效期。禁止 `email`、`to`、`contacts`、`send` 等字段。保留重复 ID 才能给每个输入行一个结果。
+项目 ID 来自用户所选项目，达人 ID 来自获授权的名单。工具只做名单预览，不接收收件邮箱、邮件正文或发送开关，禁止 `email`、`to`、`contacts`、`body`、`send` 等字段。服务端解析邮箱、查已有任务和项目有效期，保留重复 ID 以逐行反馈。用户在后台确认发送时，服务端再次校验正文，内容为空则不入队、不发信。
 
 ```json
 {
@@ -255,33 +255,58 @@
 
 ## 第 4 题 交付说明
 
-**运行边界**　Python 3.11，标准库。`--fixtures` 指向 JSON 文件或目录。输入为达人、项目、线程、工具请求、逐行回执，可选模拟响应。按第 2 题契约生成分组 `report.md` 和逐条脱敏的 `errors.log`。`--out-dir` 可隔离输出。默认离线，真实网关需另配固定 HTTPS 地址、超时和重试上限。
+**运行**　Python 3.10+，仅标准库（实测 3.10、3.11、3.12）。`--fixtures` 读取达人、项目、线程、请求和回执的 JSON 快照。按第 2 题分类，`--out-dir` 可指定 `report.md` 和 `errors.log` 的输出目录。
 
-**接入骨架**
+**接入骨架**　下列 YAML 仅示意字段归属。线上由宿主配置固定 HTTPS 地址 `GATEWAY_BASE_URL`、超时 `TIMEOUT_MS=10000`、重试上限 `MAX_RETRIES=3`。离线运行不读这些配置。
 
-- Claude Code 的 `.claude/skills/creator-review/SKILL.md` 填 `name`、`description` 和上述三条规则。`.mcp.json` 下设 `mcpServers.creator`，填 `type=http`、`url`。MCP 服务仅注册第 2 题三个工具，每个定义 `name / description / inputSchema`，服务端逐次鉴权。[Skill](https://code.claude.com/docs/en/skills) · [MCP](https://code.claude.com/docs/en/mcp)
-- n8n 路径为触发器 → 校验 → HTTP Request（POST、固定 URL、工具名与参数、超时）→ Switch。开启 `Include Response Headers and Status` 与 `Never Error`，2xx 校验后分流，429 走 Wait，401/403 停止，其他异常转人工。网络失败由 Error Trigger 接管，只记对象和错误码。[HTTP Request](https://docs.n8n.io/integrations/builtin/core-nodes/n8n-nodes-base.httprequest) · [错误工作流](https://docs.n8n.io/flow-logic/error-handling/)
+[Claude Code Skill](https://code.claude.com/docs/en/skills) 的正文采用第 2 题三条规则。[MCP](https://code.claude.com/docs/en/mcp) 服务端只注册下列工具。
 
-**凭据与确认**　会话或密钥一旦进入对话和日志，就有被复制、重放的风险。凭据留在受控网关，按用户、品牌和资源授权。Agent 不直连数据库、不改余额、不支付。按规则 1–4，付费操作先确认费用，单条与批量邀请、还价、接受、拒绝、报价确认、登记视频、改成本或标签、隐藏、刷新和加标签都由有权限的人在后台确认。
+```yaml
+SKILL.md:
+  name: creator-review
+  description: 筛选达人、预览名单、拟议价草稿
+.mcp.json:
+  mcpServers:
+    creator: {type: http, url: "<GATEWAY_BASE_URL>/mcp"}
+MCP 服务端:
+  tools: [screen_creators, plan_invite_batch, draft_negotiation]
+  每项字段: [name, description, inputSchema]
+```
 
-**重试责任**　429 仅由一层调用方按原请求标识等待，取 `Retry-After` 和指数退避加抖动的较大值，最多重试 3 次，仍受限转人工。投递服务每 15 秒最多认领 5 行，30000 ms 预算到期未投递的原行标记 `failed/drain_budget_exceeded`，由服务下轮重试。两轮无变化交值班，Agent 不补发。缺字段或坏 JSON 单独修复后重跑。
+n8n 的 [HTTP Request](https://docs.n8n.io/integrations/builtin/core-nodes/n8n-nodes-base.httprequest) 返回状态码与响应头，网络异常进入独立的[错误工作流](https://docs.n8n.io/flow-logic/error-handling/)。
 
-**本地自查记录**（仓库根目录）
+```yaml
+HTTP Request:
+  method: POST
+  url: "<GATEWAY_BASE_URL>/tools"
+  body: [tool_name, params]
+  options: {timeout: TIMEOUT_MS, fullResponse: true, neverError: true}
+Switch:
+  "2xx": 校验响应并逐行分类
+  "429": Wait 后重试原请求
+  "401/403": 停止并核对身份或归属
+  其他: 转人工
+错误工作流: Error Trigger → 仅记录对象标识和错误码
+```
 
-| 操作 | 观察结果 |
+**权限**　会话或密钥进入对话和日志后可能被重放。网关保管凭据、逐次鉴权。按规则 1–4，付费查询、单条与批量邀请、还价、接受、拒绝、报价确认、登记视频、改成本或标签、隐藏、刷新和加标签均须人在后台确认。Agent 无数据库和支付权限。
+
+**重试**　缺字段或坏 JSON 单独修正后重跑。429 只由调用方按原请求标识重试，等待 `Retry-After` 与指数退避加抖动两者的较大值，缺少有效等待时间或重试达上限则转人工。投递服务每 15 秒最多认领 5 行，30000 ms 预算耗尽时未投递的已认领行标 `failed/drain_budget_exceeded`，下轮重试。两轮无进展交值班，Agent 不补发。
+
+**实测与核对**（仓库根目录）
+
+| 操作 | 结果 |
 | --- | --- |
 | `python -B agent_bridge/agent_bridge.py` | 21 条判断，5 条预置异常 |
-| `python -B -m unittest discover -s agent_bridge -v` | 22 个测试通过，含 200/201 个邮箱和 1000/1001 行 |
-| 对照 `s1` 原始名单和报告 | `c03` 无联系方式被排除，同粉丝数的 `c01` 在 `c02` 前 |
-| 查 `errors.log` | 429 等待 18 秒，401、403 分开记录，坏 JSON 和缺字段各一条 |
-| `Get-FileHash report.md,agent_bridge/report.md,errors.log,agent_bridge/errors.log` | 两对副本各自一致，SHA-256 前八位分别为 `C6729603`、`EF624DB5` |
-| `git status --short --untracked-files=all` 与暂存清单比对 | 只纳入规定的 9 个文件，无凭据、环境文件或缓存 |
+| `python -B -m unittest discover -s agent_bridge -v` | 30 个测试通过，含 200/201 个邮箱和 1000/1001 行 |
+| 对照 `s1` 与达人目录 | 排除 `c03`，同粉丝数的 `c01` 在 `c02` 前 |
+| 查 `errors.log` | 429 等待 18 秒，401、403、坏 JSON、缺字段各一条 |
+| `Get-FileHash report.md,agent_bridge/report.md,errors.log,agent_bridge/errors.log` | 两对副本各自一致，SHA-256 前八位为 `C6729603`、`EF624DB5` |
+| `git status --short --untracked-files=all` 与暂存清单比对 | 仅规定的 9 个文件，无凭据、环境文件或缓存 |
 
-**一次自修**　首跑 `r04` 待重试，`b1/p1/2/c01` 却显示 `planned/awaiting_confirmation`。用同一份样本复现后，发现预览只查项目既有记录，漏看重试回执，可能重复邀约。合并同项目当前回执并预留邮箱后重跑，该行变为 `duplicate/retry_pending`，共用邮箱的 `c02` 也被去重。回归测试确认其他项目不受影响。
+**自查自修**　删去待重试达人 `c01` 的播放量后，同邮箱的 `c02` 误变为可邀约。排查发现预览先过滤资料不全的达人，丢掉了原任务占用的邮箱。改为先合并回执并保留既有任务地址。回归测试确认 `c02` 恢复去重，`c04` 仍可预览。
 
-**上线异常同步示例**
-
-> 10:20 发现多条预算超时被展示为永久失败，初判状态映射错误，实际投递进度待核。建议立即暂停该提示和人工补发，保留服务端原任务重试。我会核对队列与回执，回滚映射并重算受影响报告。10:40 前同步影响范围和验证结果。
+**上线同步示例**　10:20 发现多条预算超时被标为永久失败，初判映射错误。请暂停人工补发，保留原任务重试。我会核对队列和回执，回滚映射并重算报告，10:40 前同步影响范围和验证结果。
 
 ## 加分题 第一版产品取舍
 
